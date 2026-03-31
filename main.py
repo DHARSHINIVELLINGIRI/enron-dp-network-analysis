@@ -1,121 +1,92 @@
+import config
+from data_loader import EnronDataLoader
+from privacy_engine import PrivacyEngine
+from network_analysis import NetworkAnalyzer
+from metrics import PrivacyMetrics
+from mobility_model import MobilityPredictor
+from visuals import ProjectVisualizer
 import pandas as pd
 import networkx as nx
-import numpy as np
-import matplotlib.pyplot as plt
+import time
 
-# ==============================
-# STEP 1: LOAD DATASET
-# ==============================
-df = pd.read_csv("data/emails.csv").head(5000)
+def print_top_nodes(bc_dict, label, limit=5):
+    print(f"Top {limit} Important Nodes ({label}):")
+    sorted_nodes = sorted(bc_dict.items(), key=lambda x: x[1], reverse=True)[:limit]
+    for node, val in sorted_nodes:
+        print(f"{node} : {val}")
 
-# ==============================
-# STEP 2: BUILD GRAPH
-# ==============================
-G = nx.DiGraph()
-
-def get_field(text, field):
-    for line in str(text).split("\n"):
-        if line.startswith(field):
-            return line.replace(field, "").strip()
-    return None
-
-for index, row in df.iterrows():
-    msg = row['message']
+def run_project():
+    # --- STEP 1: LOAD DATA ---
+    print("\n[1/4] Loading and Filtering Data...")
+    loader = EnronDataLoader(config.DATA_PATH, limit=config.SAMPLE_SIZE)
+    df_edges = loader.parse_emails()
+    G_orig = loader.build_graph(df_edges)
     
-    sender = get_field(msg, "From:")
-    receivers = get_field(msg, "To:")
+    analyzer = NetworkAnalyzer()
+    orig_res = analyzer.compute_metrics(G_orig)
     
-    if sender and receivers:
-        receiver_list = receivers.split(",")
+    # Baseline for Seniority Prediction
+    model = MobilityPredictor()
+    
+    # --- STEP 2: ORIGINAL SUMMARY ---
+    print("\n===== ORIGINAL GRAPH =====")
+    print(f"Nodes: {G_orig.number_of_nodes()}")
+    print(f"Edges: {G_orig.number_of_edges()}")
+    tri_orig = sum(nx.triangles(G_orig).values()) // 3
+    print(f"Total Triangles: {tri_orig}")
+    print_top_nodes(orig_res['betweenness'], "Original")
+
+    # --- STEP 3: PRIVACY EXPERIMENTS (Populating History) ---
+    print("\n[2/4] Running Privacy Experiments across Epsilon range...")
+    engine = PrivacyEngine()
+    auditor = PrivacyMetrics()
+    history = []
+    G_priv_for_viz = None # To store one sample for the graph view
+
+    for eps in config.EPSILON_VALUES:
+        G_priv = engine.apply_edge_dp(G_orig, eps)
+        priv_res = analyzer.compute_metrics(G_priv)
         
-        for r in receiver_list:
-            G.add_edge(sender, r.strip())
+        # Calculate Metrics for this Epsilon
+        f1 = model.predict_seniority(G_priv, priv_res['betweenness'])
+        bc_corr = auditor.rank_stability(orig_res['betweenness'], priv_res['betweenness'])
+        fidelity = auditor.edge_fidelity(G_orig, G_priv)
+        
+        history.append({
+            'epsilon': eps,
+            'clustering': priv_res['clustering'],
+            'f1_score': f1,
+            'bc_correlation': bc_corr,
+            'edge_recall': fidelity['recall']
+        })
+        
+        # Keep the G_priv where epsilon is 1.0 for the structural visualization
+        if eps == 1.0:
+            G_priv_for_viz = G_priv
+            # Print the summary for the 1.0 case as requested
+            print("\n===== PRIVATE GRAPH (Sample epsilon=1.0) =====")
+            print(f"Nodes: {G_priv.number_of_nodes()}")
+            print(f"Edges: {G_priv.number_of_edges()}")
+            tri_priv = sum(nx.triangles(G_priv).values()) // 3
+            print(f"Private Triangles: {tri_priv}")
+            print_top_nodes(priv_res['betweenness'], "Private")
 
-print("\n===== ORIGINAL GRAPH =====")
-print("Nodes:", G.number_of_nodes())
-print("Edges:", G.number_of_edges())
+    # --- STEP 4: AUDIT & COMPARISON ---
+    results_df = pd.DataFrame(history)
+    print("\n[3/4] ===== PRIVACY VALIDATION (SUMMARY) =====")
+    print(results_df[['epsilon', 'clustering', 'bc_correlation', 'edge_recall']].to_string(index=False))
 
-# ==============================
-# STEP 3: TRIADIC CLOSURE
-# ==============================
-triangles = nx.triangles(G.to_undirected())
-total_triangles = sum(triangles.values()) // 3
-print("Total Triangles:", total_triangles)
+    # Sample Edges
+    print("\nSample Edges (Original):", list(G_orig.edges())[:5])
+    print("Sample Edges (Private): ", list(G_priv_for_viz.edges())[:5] if G_priv_for_viz else "N/A")
 
-# ==============================
-# STEP 4: BETWEENNESS CENTRALITY
-# ==============================
-bc = nx.betweenness_centrality(G)
+    # --- STEP 5: VISUALIZATION ---
+    print("\n[4/4] Generating Visual Dashboard...")
+    viz = ProjectVisualizer()
+    # 1. Plot the 4-Pane Dashboard
+    viz.plot_complete_analysis(G_orig, G_priv_for_viz, results_df)
+    # 2. Plot the Mobility Rank Comparison
+    viz.plot_betweenness_comparison(orig_res['betweenness'], priv_res['betweenness'])
 
-top_nodes = sorted(bc.items(), key=lambda x: x[1], reverse=True)[:5]
-print("Top 5 Important Nodes (Original):")
-for node, val in top_nodes:
-    print(node, ":", val)
-
-# ==============================
-# STEP 5: DIFFERENTIAL PRIVACY
-# ==============================
-def add_noise(value, epsilon=1.0):
-    noise = np.random.laplace(0, 1/epsilon)
-    return max(0, value + noise)
-
-G_private = nx.DiGraph()
-
-for u, v in G.edges():
-    noisy_weight = add_noise(1)
-    if noisy_weight > 0.5:
-        G_private.add_edge(u, v)
-
-print("\n===== PRIVATE GRAPH =====")
-print("Nodes:", G_private.number_of_nodes())
-print("Edges:", G_private.number_of_edges())
-
-# ==============================
-# STEP 6: PRIVATE GRAPH METRICS
-# ==============================
-triangles_p = nx.triangles(G_private.to_undirected())
-total_triangles_p = sum(triangles_p.values()) // 3
-print("Private Triangles:", total_triangles_p)
-
-bc_p = nx.betweenness_centrality(G_private)
-
-top_nodes_p = sorted(bc_p.items(), key=lambda x: x[1], reverse=True)[:5]
-print("Top 5 Important Nodes (Private):")
-for node, val in top_nodes_p:
-    print(node, ":", val)
-
-# ==============================
-# STEP 7: COMPARISON
-# ==============================
-print("\n===== COMPARISON =====")
-print("Original Nodes:", G.number_of_nodes())
-print("Private Nodes:", G_private.number_of_nodes())
-
-print("Original Edges:", G.number_of_edges())
-print("Private Edges:", G_private.number_of_edges())
-
-print("Original Triangles:", total_triangles)
-print("Private Triangles:", total_triangles_p)
-
-# ==============================
-# STEP 8: VISUALIZATION
-# ==============================
-degrees = [d for n, d in G.degree()]
-plt.hist(degrees)
-plt.title("Original Graph Degree Distribution")
-plt.xlabel("Degree")
-plt.ylabel("Frequency")
-plt.show()
-
-degrees_p = [d for n, d in G_private.degree()]
-plt.hist(degrees_p)
-plt.title("Private Graph Degree Distribution")
-plt.xlabel("Degree")
-plt.ylabel("Frequency")
-plt.show()
-
-# ==============================
-# STEP 9: SAMPLE OUTPUT
-# ==============================
-print("\nSample Edges (Original):", list(G.edges())[:10])
-print("Sample Edges (Private):", list(G_private.edges())[:10])
+if __name__ == "__main__":
+    run_project()
